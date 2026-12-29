@@ -3,48 +3,86 @@
 //──────────────────────────────────────────────────────────────────────────────
 // ORB Opening Range Box
 // Author: Yulien
-// Version: 1.0.0
-// Description: Automatically draws the opening range and provides confirmed
-// 5-minute breakout alerts above or below the range.
+// Version: 1.2.0
+// Description: Institutional intraday opening range context engine featuring
+// global session presets, configurable confirmation timeframe, ORB regime
+// diagnostics (Relative ORB Width & % Daily ATR), Time-of-Day RVOL, breakout
+// displacement buffer, Break & Retest, Failed Breakout trap detection, dynamic
+// measured-move extensions, and an empirical hit-rate Mini-HUD.
 //──────────────────────────────────────────────────────────────────────────────
 
 indicator(
      title = "ORB Opening Range Box — by Yulien",
      shorttitle = "ORB Box",
      overlay = true,
-     max_boxes_count = 1,
-     max_labels_count = 200)
+     max_boxes_count = 100,
+     max_lines_count = 500,
+     max_labels_count = 500)
 
 //──────────────────────────────────────────────────────────────────────────────
-// Supported chart context
-//
-// The rectangle remains available on standard, time-based intraday charts.
-// The alert engine evaluates every confirmed 5-minute candle, so it remains
-// available only when the chart timeframe is 5 minutes or lower. On higher
-// chart timeframes, the script keeps the rectangle and enters visual-only mode.
+// Inputs — ORB Session
 //──────────────────────────────────────────────────────────────────────────────
 
-bool supportedChartContext = chart.is_standard and timeframe.isintraday and not timeframe.isticks
-bool fiveMinuteSignalsAvailable = false
-
-if supportedChartContext
-    fiveMinuteSignalsAvailable := timeframe.in_seconds() <= timeframe.in_seconds("5")
-
-if not chart.is_standard
-    runtime.error("ORB requires a standard chart that uses actual market OHLC prices.")
-
-if not timeframe.isintraday or timeframe.isticks
-    runtime.error("ORB rectangle requires a time-based intraday chart.")
-
-//──────────────────────────────────────────────────────────────────────────────
-// Inputs — ORB Rectangle
-//──────────────────────────────────────────────────────────────────────────────
+string sessionPreset = input.string(
+     defval = "NY Cash (09:30–16:00)",
+     title = "Session preset",
+     options = ["NY Cash (09:30–16:00)", "London (08:00–16:30)", "Tokyo (09:00–15:00)", "Custom"],
+     tooltip = "Selects a standard institutional cash session or Custom HH:MM boundaries.",
+     group = "ORB Session")
 
 string orbTimeframe = input.timeframe(
      defval = "15",
      title = "Opening range timeframe",
-     options = ["15", "30"],
-     group = "ORB Rectangle")
+     options = ["5", "15", "30", "60"],
+     tooltip = "Opening range duration in minutes from the session open (5m, 15m, 30m, or 60m Initial Balance).",
+     group = "ORB Session")
+
+string orbTimezoneChoice = input.string(
+     defval = "Preset default",
+     title = "Opening range timezone",
+     options = ["Preset default", "America/New_York", "Exchange", "America/Chicago", "Europe/London", "Asia/Tokyo", "UTC"],
+     tooltip = "Preset default automatically matches America/New_York, Europe/London, or Asia/Tokyo to the selected preset (America/New_York for Custom). Choose Exchange to use syminfo.timezone.",
+     group = "ORB Session")
+
+int customOpenHour = input.int(
+     defval = 9,
+     title = "Custom open hour (0–23)",
+     minval = 0,
+     maxval = 23,
+     group = "ORB Session")
+
+int customOpenMinute = input.int(
+     defval = 30,
+     title = "Custom open minute (step 5)",
+     minval = 0,
+     maxval = 55,
+     step = 5,
+     group = "ORB Session")
+
+int customCloseHour = input.int(
+     defval = 16,
+     title = "Custom close hour (0–23)",
+     minval = 0,
+     maxval = 23,
+     group = "ORB Session")
+
+int customCloseMinute = input.int(
+     defval = 0,
+     title = "Custom close minute (step 5)",
+     minval = 0,
+     maxval = 55,
+     step = 5,
+     group = "ORB Session")
+
+bool restrictToRth = input.bool(
+     defval = true,
+     title = "Freeze box and stop signals at session close",
+     tooltip = "Stops extending drawings and suppresses breakout signals outside the active session window when Extended Trading Hours are enabled.",
+     group = "ORB Session")
+
+//──────────────────────────────────────────────────────────────────────────────
+// Inputs — ORB Rectangle
+//──────────────────────────────────────────────────────────────────────────────
 
 color fillColor = input.color(
      defval = color.new(color.rgb(54, 9, 164), 85),
@@ -70,207 +108,1192 @@ int rightSpaceBars = input.int(
      maxval = 100,
      group = "ORB Rectangle")
 
+int historyDays = input.int(
+     defval = 1,
+     title = "Sessions to display",
+     minval = 1,
+     maxval = 50,
+     tooltip = "1 keeps only the current session on screen. Increase up to 50 to retain prior sessions for visual review.",
+     group = "ORB Rectangle")
+
+bool showDevelopingRange = input.bool(
+     defval = true,
+     title = "Show developing range preview",
+     tooltip = "Displays a dashed preview box from session open until the opening range closes. Never triggers breakout alerts.",
+     group = "ORB Rectangle")
+
+bool showMidline = input.bool(
+     defval = true,
+     title = "Show 50% midline",
+     group = "ORB Rectangle")
+
+color midlineColor = input.color(
+     defval = color.new(color.rgb(54, 9, 164), 35),
+     title = "Midline color",
+     group = "ORB Rectangle")
+
+bool showPriceLabels = input.bool(
+     defval = false,
+     title = "Show ORB High / Low / Mid price labels",
+     group = "ORB Rectangle")
+
 //──────────────────────────────────────────────────────────────────────────────
-// Inputs — Alerts
+// Inputs — Measured-Move Extensions
 //──────────────────────────────────────────────────────────────────────────────
+
+string extensionDisplayMode = input.string(
+     defval = "Dynamic (active breakout side)",
+     title = "Extensions display",
+     options = ["Dynamic (active breakout side)", "Both sides", "Off"],
+     tooltip = "Dynamic keeps the chart clean while inside the range, revealing upper targets only after an upper breakout and lower targets only after a lower breakout.",
+     group = "Extensions")
+
+bool showHalfAndFullExtensions = input.bool(
+     defval = true,
+     title = "Show ±0.5x and ±1.0x targets",
+     group = "Extensions")
+
+bool showExtendedTargets = input.bool(
+     defval = false,
+     title = "Show ±1.5x and ±2.0x targets",
+     group = "Extensions")
+
+bool showExtensionLabels = input.bool(
+     defval = true,
+     title = "Show extension price labels",
+     group = "Extensions")
+
+color upperExtensionColor = input.color(
+     defval = color.new(color.teal, 20),
+     title = "Upper extensions color",
+     group = "Extensions")
+
+color lowerExtensionColor = input.color(
+     defval = color.new(color.maroon, 20),
+     title = "Lower extensions color",
+     group = "Extensions")
+
+//──────────────────────────────────────────────────────────────────────────────
+// Inputs — Regime & Breakout Quality Filters
+//──────────────────────────────────────────────────────────────────────────────
+
+int regimeLookback = input.int(
+     defval = 20,
+     title = "Average ORB lookback (sessions)",
+     minval = 5,
+     maxval = 100,
+     tooltip = "Number of prior confirmed sessions used to compute out-of-sample Relative ORB Width.",
+     group = "Regime & Quality")
+
+int atrLength = input.int(
+     defval = 14,
+     title = "Daily ATR length",
+     minval = 5,
+     maxval = 50,
+     group = "Regime & Quality")
+
+float compressedThreshold = input.float(
+     defval = 0.65,
+     title = "Compressed ORB threshold (x Avg)",
+     minval = 0.10,
+     maxval = 0.95,
+     step = 0.05,
+     group = "Regime & Quality")
+
+float extendedThreshold = input.float(
+     defval = 1.40,
+     title = "Extended ORB threshold (x Avg)",
+     minval = 1.05,
+     maxval = 3.00,
+     step = 0.05,
+     group = "Regime & Quality")
+
+string bufferMode = input.string(
+     defval = "None",
+     title = "Breakout displacement buffer",
+     options = ["None", "Ticks", "% of ORB width"],
+     tooltip = "Requires the confirmation close to clear the ORB border by a minimum displacement to filter 1-tick sweeps.",
+     group = "Regime & Quality")
+
+int bufferTicks = input.int(
+     defval = 2,
+     title = "Buffer size (ticks)",
+     minval = 0,
+     maxval = 100,
+     group = "Regime & Quality")
+
+float bufferOrbPct = input.float(
+     defval = 5.0,
+     title = "Buffer size (% of ORB width)",
+     minval = 0.0,
+     maxval = 50.0,
+     step = 1.0,
+     group = "Regime & Quality")
+
+int rvolLookback = input.int(
+     defval = 15,
+     title = "Time-of-day RVOL lookback (sessions)",
+     minval = 3,
+     maxval = 30,
+     tooltip = "Compares confirmation-bar volume against the exact same intraday clock slot over prior sessions.",
+     group = "Regime & Quality")
+
+bool enableRvolFilter = input.bool(
+     defval = false,
+     title = "Require minimum RVOL for breakouts",
+     tooltip = "When enabled, suppresses primary breakout signals unless Time-of-Day RVOL meets the threshold below.",
+     group = "Regime & Quality")
+
+float minBreakoutRvol = input.float(
+     defval = 1.25,
+     title = "Minimum breakout RVOL (x)",
+     minval = 0.50,
+     maxval = 5.00,
+     step = 0.05,
+     group = "Regime & Quality")
+
+//──────────────────────────────────────────────────────────────────────────────
+// Inputs — Breakout Engine, Secondary Setups & Alerts
+//──────────────────────────────────────────────────────────────────────────────
+
+string confirmTimeframe = input.timeframe(
+     defval = "5",
+     title = "Confirmation candle timeframe",
+     options = ["1", "3", "5", "15"],
+     tooltip = "Closed-candle timeframe used to confirm breakouts, retests, and failed breakouts (default 5m).",
+     group = "Signals & Alerts")
+
+string signalFrequencyMode = input.string(
+     defval = "Every confirmed crossing",
+     title = "Breakout signal mode",
+     options = ["Every confirmed crossing", "First breakout per direction", "First breakout of session"],
+     tooltip = "Controls whether repeated crossings on choppy sessions re-trigger primary breakout signals.",
+     group = "Signals & Alerts")
 
 bool enableUpperAlert = input.bool(
      defval = true,
      title = "Enable upper breakout alert",
-     group = "5M Alerts")
+     group = "Signals & Alerts")
 
 bool enableLowerAlert = input.bool(
      defval = true,
      title = "Enable lower breakout alert",
-     group = "5M Alerts")
+     group = "Signals & Alerts")
+
+bool enableRetestSignals = input.bool(
+     defval = true,
+     title = "Enable Break & Retest signals",
+     tooltip = "Detects when price pulls back to test the broken ORB boundary and closes defending the breakout.",
+     group = "Signals & Alerts")
+
+bool enableFailedBreakoutSignals = input.bool(
+     defval = true,
+     title = "Enable Failed Breakout (trap) signals",
+     tooltip = "Detects when a confirmed breakout fails to reach +1.0x and closes back inside the ORB within the failure window.",
+     group = "Signals & Alerts")
+
+int failedBreakoutMaxBars = input.int(
+     defval = 12,
+     title = "Failed breakout max window (confirmation bars)",
+     minval = 1,
+     maxval = 60,
+     group = "Signals & Alerts")
+
+bool enableDynamicAlerts = input.bool(
+     defval = true,
+     title = "Emit dynamic alert() calls",
+     tooltip = "Fires Pine alert() with exact prices, regime, and RVOL using automatic Once-Per-Bar timing.",
+     group = "Signals & Alerts")
 
 bool showSignalMarkers = input.bool(
      defval = false,
      title = "Show test markers",
-     tooltip = "Displays confirmed breakouts for the current day. Useful for validating signals during Bar Replay.",
-     group = "5M Alerts")
+     tooltip = "Displays confirmed breakouts, retests, and failed breakouts for retained sessions.",
+     group = "Signals & Alerts")
 
 //──────────────────────────────────────────────────────────────────────────────
-// Operating mode status
+// Inputs — Mini-HUD & Status Banner
+//──────────────────────────────────────────────────────────────────────────────
+
+bool showMiniHud = input.bool(
+     defval = true,
+     title = "Show ORB Context & Hit-Rate Mini-HUD",
+     tooltip = "Displays live session state, ORB regime (x Avg & % Daily ATR), Time-of-Day RVOL, and empirical +0.5x / +1.0x hit rates across loaded sessions.",
+     group = "HUD & Status Banner")
+
+string miniHudPosition = input.string(
+     defval = "Bottom Right",
+     title = "Mini-HUD position",
+     options = ["Bottom Right", "Bottom Left", "Top Right", "Top Left"],
+     group = "HUD & Status Banner")
+
+string statusBannerMode = input.string(
+     defval = "Full",
+     title = "Visual-only warning display",
+     options = ["Full", "Compact", "Hidden"],
+     tooltip = "Controls the warning banner displayed when confirmation signals are unavailable on the current chart timeframe.",
+     group = "HUD & Status Banner")
+
+string statusBannerPosition = input.string(
+     defval = "Top Right",
+     title = "Warning position",
+     options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"],
+     group = "HUD & Status Banner")
+
+//──────────────────────────────────────────────────────────────────────────────
+// Supported chart context and session resolution
+//──────────────────────────────────────────────────────────────────────────────
+
+int confirmSeconds = timeframe.in_seconds(confirmTimeframe)
+int chartTimeframeSeconds = timeframe.in_seconds()
+
+bool supportedChartContext = chart.is_standard and timeframe.isintraday and not timeframe.isticks
+bool confirmSignalsAvailable = (
+     supportedChartContext and
+     chartTimeframeSeconds > 0 and
+     chartTimeframeSeconds <= confirmSeconds and
+     confirmSeconds % chartTimeframeSeconds == 0)
+
+if not chart.is_standard
+    runtime.error("ORB requires a standard chart that uses actual market OHLC prices.")
+
+if not timeframe.isintraday or timeframe.isticks
+    runtime.error("ORB rectangle requires a time-based intraday chart.")
+
+string presetDefaultTimezone = switch sessionPreset
+    "London (08:00–16:30)" => "Europe/London"
+    "Tokyo (09:00–15:00)" => "Asia/Tokyo"
+    => "America/New_York"
+
+string effectiveTimezone = switch orbTimezoneChoice
+    "Preset default" => presetDefaultTimezone
+    "Exchange" => syminfo.timezone
+    => orbTimezoneChoice
+
+int openMinuteOfDay = switch sessionPreset
+    "NY Cash (09:30–16:00)" => 9 * 60 + 30
+    "London (08:00–16:30)" => 8 * 60
+    "Tokyo (09:00–15:00)" => 9 * 60
+    => customOpenHour * 60 + customOpenMinute
+
+int rthCloseMinuteOfDay = switch sessionPreset
+    "NY Cash (09:30–16:00)" => 16 * 60
+    "London (08:00–16:30)" => 16 * 60 + 30
+    "Tokyo (09:00–15:00)" => 15 * 60
+    => customCloseHour * 60 + customCloseMinute
+
+int orbDurationMinutes = switch orbTimeframe
+    "5" => 5
+    "15" => 15
+    "30" => 30
+    "60" => 60
+    => 15
+
+if rthCloseMinuteOfDay <= openMinuteOfDay + orbDurationMinutes
+    runtime.error("ORB session close time must occur strictly after the opening range window ends.")
+
+int orbDurationMs = orbDurationMinutes * 60000
+
+// Choose an opening-range request timeframe whose bar boundaries align with
+// openMinuteOfDay across 24-hour futures, ETH, and RTH sessions.
+string orbRequestTimeframe = (openMinuteOfDay % 30 == 0)
+     ? (orbTimeframe == "60" ? "30" : orbTimeframe)
+     : ((openMinuteOfDay % 15 == 0 and orbTimeframe != "5") ? "15" : "5")
+
+// Skip lower-timeframe confirmation series when running in visual-only mode.
+string signalRequestTimeframe = confirmSignalsAvailable ? confirmTimeframe : timeframe.period
+
+//──────────────────────────────────────────────────────────────────────────────
+// Helpers
+//──────────────────────────────────────────────────────────────────────────────
+
+f_dayKey(int ts, string tz) =>
+    na(ts) ? int(na) : year(ts, tz) * 10000 + month(ts, tz) * 100 + dayofmonth(ts, tz)
+
+f_minuteOfDay(int ts, string tz) =>
+    na(ts) ? int(na) : hour(ts, tz) * 60 + minute(ts, tz)
+
+f_formatChartTimeframe() =>
+    string formatted = timeframe.period
+    if timeframe.isseconds
+        formatted := str.tostring(timeframe.multiplier) + "s"
+    else if timeframe.isminutes
+        if timeframe.multiplier >= 60 and timeframe.multiplier % 60 == 0
+            formatted := str.tostring(int(timeframe.multiplier / 60)) + "H"
+        else
+            formatted := str.tostring(timeframe.multiplier) + "m"
+    formatted
+
+f_resolvePosition(string posName) =>
+    switch posName
+        "Top Left" => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left" => position.bottom_left
+        => position.top_right
+
+f_presetShortLabel(string preset) =>
+    switch preset
+        "NY Cash (09:30–16:00)" => "NY 09:30"
+        "London (08:00–16:30)" => "LDN 08:00"
+        "Tokyo (09:00–15:00)" => "TKY 09:00"
+        => "Custom"
+
+f_addExtension(
+     int leftTime,
+     int rightTime,
+     float price,
+     string tagText,
+     color levelColor,
+     bool withLabel,
+     int dayKey,
+     array<line> allLines,
+     array<int> allLineDays,
+     array<line> activeLines,
+     array<label> allLabels,
+     array<int> allLabelDays,
+     array<label> activeLabels) =>
+    line extLine = line.new(
+         x1 = leftTime,
+         y1 = price,
+         x2 = rightTime,
+         y2 = price,
+         xloc = xloc.bar_time,
+         color = levelColor,
+         style = line.style_dashed,
+         width = 1)
+    array.push(allLines, extLine)
+    array.push(allLineDays, dayKey)
+    array.push(activeLines, extLine)
+
+    if withLabel
+        label extLabel = label.new(
+             x = rightTime,
+             y = price,
+             text = tagText + " " + str.tostring(price, format.mintick),
+             xloc = xloc.bar_time,
+             yloc = yloc.price,
+             color = color.new(levelColor, 100),
+             style = label.style_label_left,
+             textcolor = levelColor,
+             size = size.small)
+        array.push(allLabels, extLabel)
+        array.push(allLabelDays, dayKey)
+        array.push(activeLabels, extLabel)
+
+//──────────────────────────────────────────────────────────────────────────────
+// Operating mode status banner
 //──────────────────────────────────────────────────────────────────────────────
 
 var table signalStatusTable = table.new(
-     position = position.top_right,
+     position = f_resolvePosition(statusBannerPosition),
      columns = 1,
      rows = 1,
      frame_color = color.orange,
      frame_width = 1)
 
 if barstate.islast
-    if fiveMinuteSignalsAvailable
+    if confirmSignalsAvailable or statusBannerMode == "Hidden"
         table.clear(signalStatusTable, 0, 0, 0, 0)
     else
+        string formattedTf = f_formatChartTimeframe()
+        string bannerText = statusBannerMode == "Compact"
+             ? "ORB visual-only (" + formattedTf + ") — " + confirmTimeframe + "m signals off"
+             : "ORB rectangle active\n" + confirmTimeframe + "m alerts and markers are unavailable on " + formattedTf + ".\nUse a chart timeframe <= " + confirmTimeframe + "m that evenly divides " + confirmTimeframe + "m."
         table.cell(
              table_id = signalStatusTable,
              column = 0,
              row = 0,
-             text = "ORB rectangle active\n5M alerts and markers are unavailable on " + timeframe.period + ".\nUse a chart timeframe of 5 minutes or lower.",
+             text = bannerText,
              text_color = color.black,
              text_size = size.small,
              bgcolor = color.new(color.orange, 10))
 
 //──────────────────────────────────────────────────────────────────────────────
-// Opening range calculation
+// 1. Opening range & Out-of-Sample Relative ORB Width calculation
 //
-// This function runs inside the selected ORB timeframe.
-//
-// When a new ORB-timeframe candle begins, the previous candle is confirmed.
-// If that previous candle began at 09:30, its high and low are permanently fixed.
-//
-// hour() and minute() use the symbol exchange timezone by default.
+// Runs inside orbRequestTimeframe and publishes strictly confirmed [1] values.
+// Historical ORB widths are stored in an out-of-sample rolling queue so even
+// short-history sub-minute charts receive a full N-session baseline.
 //──────────────────────────────────────────────────────────────────────────────
 
-f_openingRange() =>
+f_openingRange(int durationMinutes, int openStartMin, int lookbackSessions, string tz) =>
+    var float accumHigh = na
+    var float accumLow = na
+    var int accumStart = na
     var float confirmedHigh = na
     var float confirmedLow = na
     var int openingTime = na
+    var float publishedAvgWidth = na
+    var float publishedWidthRatio = na
+    var array<float> priorWidths = array.new<float>()
 
-    bool requestedNewDay = ta.change(time("D")) != 0
+    int currentDayKey = f_dayKey(time, tz)
+    int previousDayKey = currentDayKey[1]
+    bool requestedNewDay = not na(previousDayKey) and currentDayKey != previousDayKey
 
     if requestedNewDay
+        accumHigh := na
+        accumLow := na
+        accumStart := na
         confirmedHigh := na
         confirmedLow := na
         openingTime := na
+        publishedAvgWidth := na
+        publishedWidthRatio := na
 
-    bool requestedBarAdvanced = ta.change(time) != 0
-    bool previousBarIsOpening = false
+    bool requestedBarAdvanced = not na(time[1]) and time != time[1]
+    bool previousBarSameDay = not requestedNewDay and not na(previousDayKey) and currentDayKey == previousDayKey
 
-    if requestedBarAdvanced and not na(time[1])
-        previousBarIsOpening := hour(time[1]) == 9 and minute(time[1]) == 30
+    if requestedBarAdvanced and previousBarSameDay and na(confirmedHigh)
+        int prevMinuteOfDay = f_minuteOfDay(time[1], tz)
+        int durationWindowMs = durationMinutes * 60000
 
-    if previousBarIsOpening
-        confirmedHigh := high[1]
-        confirmedLow := low[1]
-        openingTime := time[1]
+        if prevMinuteOfDay == openStartMin
+            accumHigh := high[1]
+            accumLow := low[1]
+            accumStart := time[1]
+        else if not na(accumStart) and time[1] > accumStart and time[1] < accumStart + durationWindowMs
+            accumHigh := math.max(accumHigh, high[1])
+            accumLow := math.min(accumLow, low[1])
 
-    [time, confirmedHigh, confirmedLow, openingTime]
+        if not na(accumStart) and time_close[1] >= accumStart + durationWindowMs
+            confirmedHigh := accumHigh
+            confirmedLow := accumLow
+            openingTime := accumStart
 
-// lookahead_on does not introduce future prices because the published levels
-// come exclusively from high[1] and low[1], which belong to a fully closed bar.
-[requestedTime, rangeHigh, rangeLow, rangeOpeningTime] = request.security(
+            float todayWidth = confirmedHigh - confirmedLow
+            int sampleCount = array.size(priorWidths)
+            if sampleCount > 0
+                float baselineAvg = array.avg(priorWidths)
+                publishedAvgWidth := baselineAvg
+                publishedWidthRatio := baselineAvg > 0.0 ? todayWidth / baselineAvg : float(na)
+            else
+                publishedAvgWidth := float(na)
+                publishedWidthRatio := float(na)
+
+            if todayWidth > 0.0
+                array.push(priorWidths, todayWidth)
+                while array.size(priorWidths) > lookbackSessions
+                    array.shift(priorWidths)
+
+    [time[1], confirmedHigh, confirmedLow, openingTime, publishedAvgWidth, publishedWidthRatio]
+
+[closedOrbBarTime, rangeHigh, rangeLow, rangeOpeningTime, avgPriorOrbWidth, relativeOrbRatio] = request.security(
      symbol = syminfo.tickerid,
-     timeframe = orbTimeframe,
-     expression = f_openingRange(),
+     timeframe = orbRequestTimeframe,
+     expression = f_openingRange(orbDurationMinutes, openMinuteOfDay, regimeLookback, effectiveTimezone),
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on)
+
+// Prior closed Daily ATR(N) — strictly [1] offset so zero intrabar repainting
+// or lookahead bias occurs during the active session.
+float confirmedDailyAtr = request.security(
+     symbol = syminfo.tickerid,
+     timeframe = "D",
+     expression = ta.atr(atrLength)[1],
      gaps = barmerge.gaps_off,
      lookahead = barmerge.lookahead_on)
 
 //──────────────────────────────────────────────────────────────────────────────
-// Rectangle creation and updates
+// 2. Confirmation candles & O(1) Time-of-Day RVOL ring buffer
+//
+// Compares confirmation-bar volume[1] strictly out-of-sample against the same
+// minute-of-day slot across the last N sessions.
 //──────────────────────────────────────────────────────────────────────────────
 
-var box orbBox = na
-var array<label> signalLabels = array.new<label>()
+f_confirmationContext(string tz, int lookback) =>
+    var matrix<float> slotVolumes = matrix.new<float>(1440, lookback, 0.0)
+    var array<int> slotWriteIdx = array.new<int>(1440, 0)
+    var array<int> slotCount = array.new<int>(1440, 0)
+    var array<float> slotSum = array.new<float>(1440, 0.0)
+    var float publishedRvol = na
 
-bool chartNewDay = ta.change(time("D")) != 0
+    bool confirmBarAdvanced = not na(time[1]) and time != time[1]
+    if confirmBarAdvanced
+        int slot = f_minuteOfDay(time[1], tz)
+        float closedVol = volume[1]
+        if not na(slot) and slot >= 0 and slot < 1440 and not na(closedVol) and closedVol > 0.0
+            int cnt = array.get(slotCount, slot)
+            float sum = array.get(slotSum, slot)
+            if cnt > 0 and sum > 0.0
+                float meanVol = sum / cnt
+                publishedRvol := meanVol > 0.0 ? closedVol / meanVol : float(na)
+            else
+                publishedRvol := float(na)
+
+            int wIdx = array.get(slotWriteIdx, slot)
+            float evictedVol = cnt >= lookback ? matrix.get(slotVolumes, slot, wIdx) : 0.0
+            int nextCnt = cnt >= lookback ? lookback : cnt + 1
+            float nextSum = math.max(0.0, sum - evictedVol + closedVol)
+
+            matrix.set(slotVolumes, slot, wIdx, closedVol)
+            array.set(slotCount, slot, nextCnt)
+            array.set(slotSum, slot, nextSum)
+            array.set(slotWriteIdx, slot, (wIdx + 1) % lookback)
+        else
+            publishedRvol := float(na)
+
+    [time[1], open[1], high[1], low[1], close[1], close[2], publishedRvol]
+
+[closedConfirmTime, closedConfirmOpen, closedConfirmHigh, closedConfirmLow, closedConfirmClose, precedingConfirmClose, closedConfirmRvol] = request.security(
+     symbol = syminfo.tickerid,
+     timeframe = signalRequestTimeframe,
+     expression = f_confirmationContext(effectiveTimezone, rvolLookback),
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_on)
+
+//──────────────────────────────────────────────────────────────────────────────
+// Session lifecycle, developing preview, and confirmed rectangle management
+//──────────────────────────────────────────────────────────────────────────────
+
+int chartDayKey = f_dayKey(time, effectiveTimezone)
+int chartMinuteOfDay = f_minuteOfDay(time, effectiveTimezone)
+int rangeDayKey = f_dayKey(rangeOpeningTime, effectiveTimezone)
+
+bool chartNewDay = not na(chartDayKey[1]) and chartDayKey != chartDayKey[1]
+bool inActiveDisplayWindow = not restrictToRth or chartMinuteOfDay < rthCloseMinuteOfDay
+
+var array<int> retainedDays = array.new<int>()
+
+var array<box> sessionBoxes = array.new<box>()
+var array<int> sessionBoxDays = array.new<int>()
+
+var array<line> sessionMidlines = array.new<line>()
+var array<int> sessionMidlineDays = array.new<int>()
+
+var array<label> sessionPriceLabels = array.new<label>()
+var array<int> sessionPriceLabelDays = array.new<int>()
+
+var array<line> sessionExtensionLines = array.new<line>()
+var array<int> sessionExtensionLineDays = array.new<int>()
+var array<line> currentSessionExtLines = array.new<line>()
+
+var array<label> sessionExtensionLabels = array.new<label>()
+var array<int> sessionExtensionLabelDays = array.new<int>()
+var array<label> currentSessionExtLabels = array.new<label>()
+
+var array<label> signalLabels = array.new<label>()
+var array<int> signalLabelDays = array.new<int>()
+
+var box currentOrbBox = na
+var line currentMidline = na
+var label currentHighLabel = na
+var label currentLowLabel = na
+var label currentMidLabel = na
+var int lastActiveCloseTime = na
+
+var bool upperExtensionsDrawnToday = false
+var bool lowerExtensionsDrawnToday = false
+
+var box developingBox = na
+var float developingHigh = na
+var float developingLow = na
+var int developingStart = na
+
+var bool upperTriggeredThisSession = false
+var bool lowerTriggeredThisSession = false
+
+var bool upperLegActive = false
+var bool lowerLegActive = false
+var int barsInUpperLeg = 0
+var int barsInLowerLeg = 0
+var bool upperLegReachedFull = false
+var bool lowerLegReachedFull = false
+var bool upperRetestFiredInLeg = false
+var bool lowerRetestFiredInLeg = false
+
+var string sessionStateEvent = "Inside Range"
+
+// Empirical ticker hit-rate statistics across loaded sessions
+var int firstSessionBreakoutDir = 0
+var bool sessionStoppedOpposite = false
+var bool sessionCountedHalf = false
+var bool sessionCountedFull = false
+
+var int statBreakoutSessions = 0
+var int statHitHalfSessions = 0
+var int statHitFullSessions = 0
+
+if na(chartDayKey[1]) and not na(chartDayKey)
+    array.push(retainedDays, chartDayKey)
 
 if chartNewDay
-    if not na(orbBox)
-        box.delete(orbBox)
-        orbBox := na
+    // Snap the outgoing session's drawings to its final in-session close so
+    // retained historical boxes and lines do not bleed into future sessions.
+    if not na(lastActiveCloseTime)
+        if not na(currentOrbBox)
+            box.set_right(currentOrbBox, lastActiveCloseTime)
+        if not na(currentMidline)
+            line.set_x2(currentMidline, lastActiveCloseTime)
+        if not na(currentHighLabel)
+            label.set_x(currentHighLabel, lastActiveCloseTime)
+        if not na(currentLowLabel)
+            label.set_x(currentLowLabel, lastActiveCloseTime)
+        if not na(currentMidLabel)
+            label.set_x(currentMidLabel, lastActiveCloseTime)
 
-    for signalLabel in signalLabels
-        label.delete(signalLabel)
-    array.clear(signalLabels)
+        for extLine in currentSessionExtLines
+            line.set_x2(extLine, lastActiveCloseTime)
+        for extLabel in currentSessionExtLabels
+            label.set_x(extLabel, lastActiveCloseTime)
 
-bool requestedTimeAdvanced = ta.change(requestedTime) != 0
-bool newConfirmedRange = false
+    currentOrbBox := na
+    currentMidline := na
+    currentHighLabel := na
+    currentLowLabel := na
+    currentMidLabel := na
+    lastActiveCloseTime := na
+    array.clear(currentSessionExtLines)
+    array.clear(currentSessionExtLabels)
+    upperExtensionsDrawnToday := false
+    lowerExtensionsDrawnToday := false
 
-if requestedTimeAdvanced and not na(rangeOpeningTime)
-    if na(rangeOpeningTime[1]) or rangeOpeningTime != rangeOpeningTime[1]
-        newConfirmedRange := true
+    if not na(developingBox)
+        box.delete(developingBox)
+        developingBox := na
+    developingHigh := na
+    developingLow := na
+    developingStart := na
 
-// The right border is projected using the chart bar duration.
-int chartBarDurationMs = time_close - time
-int dynamicRightTime = time_close + rightSpaceBars * chartBarDurationMs
+    upperTriggeredThisSession := false
+    lowerTriggeredThisSession := false
 
-if newConfirmedRange
-    if not na(orbBox)
-        box.delete(orbBox)
+    upperLegActive := false
+    lowerLegActive := false
+    barsInUpperLeg := 0
+    barsInLowerLeg := 0
+    upperLegReachedFull := false
+    lowerLegReachedFull := false
+    upperRetestFiredInLeg := false
+    lowerRetestFiredInLeg := false
+    sessionStateEvent := "Inside Range"
 
-    orbBox := box.new(
-         left = rangeOpeningTime,
-         top = rangeHigh,
-         right = dynamicRightTime,
-         bottom = rangeLow,
-         xloc = xloc.bar_time,
-         border_color = borderColor,
-         border_width = borderWidth,
-         bgcolor = fillColor)
+    firstSessionBreakoutDir := 0
+    sessionStoppedOpposite := false
+    sessionCountedHalf := false
+    sessionCountedFull := false
 
-if not na(orbBox)
-    box.set_right(orbBox, dynamicRightTime)
-    box.set_top(orbBox, rangeHigh)
-    box.set_bottom(orbBox, rangeLow)
-    box.set_border_color(orbBox, borderColor)
-    box.set_border_width(orbBox, borderWidth)
-    box.set_bgcolor(orbBox, fillColor)
+    array.push(retainedDays, chartDayKey)
 
-//──────────────────────────────────────────────────────────────────────────────
-// Confirmed 5-minute candles
-//
-// closedFiveMinuteTime corresponds to time[1] from the 5-minute context.
-// When it changes, a new 5-minute candle has been fully confirmed.
-//──────────────────────────────────────────────────────────────────────────────
+    while array.size(retainedDays) > historyDays
+        int evictedDay = array.shift(retainedDays)
 
-[closedFiveMinuteTime, closedFiveMinuteClose, precedingFiveMinuteClose] = request.security(
-     symbol = syminfo.tickerid,
-     timeframe = "5",
-     expression = [time[1], close[1], close[2]],
-     gaps = barmerge.gaps_off,
-     lookahead = barmerge.lookahead_on)
+        while array.size(sessionBoxDays) > 0 and array.get(sessionBoxDays, 0) <= evictedDay
+            array.shift(sessionBoxDays)
+            box.delete(array.shift(sessionBoxes))
 
-bool newConfirmedFiveMinuteCandle = ta.change(closedFiveMinuteTime) != 0
+        while array.size(sessionMidlineDays) > 0 and array.get(sessionMidlineDays, 0) <= evictedDay
+            array.shift(sessionMidlineDays)
+            line.delete(array.shift(sessionMidlines))
+
+        while array.size(sessionPriceLabelDays) > 0 and array.get(sessionPriceLabelDays, 0) <= evictedDay
+            array.shift(sessionPriceLabelDays)
+            label.delete(array.shift(sessionPriceLabels))
+
+        while array.size(sessionExtensionLineDays) > 0 and array.get(sessionExtensionLineDays, 0) <= evictedDay
+            array.shift(sessionExtensionLineDays)
+            line.delete(array.shift(sessionExtensionLines))
+
+        while array.size(sessionExtensionLabelDays) > 0 and array.get(sessionExtensionLabelDays, 0) <= evictedDay
+            array.shift(sessionExtensionLabelDays)
+            label.delete(array.shift(sessionExtensionLabels))
+
+        while array.size(signalLabelDays) > 0 and array.get(signalLabelDays, 0) <= evictedDay
+            array.shift(signalLabelDays)
+            label.delete(array.shift(signalLabels))
 
 bool rangeIsAvailable = (
      not na(rangeHigh) and
      not na(rangeLow) and
-     not na(rangeOpeningTime))
+     not na(rangeOpeningTime) and
+     rangeDayKey == chartDayKey)
 
-// Upper breakout:
-// the previous 5-minute close was inside or at the range and the new close
-// finishes above the upper border.
-bool upperBreakout = (
-     fiveMinuteSignalsAvailable and
-     newConfirmedFiveMinuteCandle and
-     rangeIsAvailable and
-     closedFiveMinuteClose > rangeHigh and
-     precedingFiveMinuteClose <= rangeHigh)
+float rangeWidth = rangeIsAvailable ? (rangeHigh - rangeLow) : float(na)
+float rangeMidPrice = rangeIsAvailable ? (rangeHigh + rangeLow) * 0.5 : float(na)
+float orbDailyAtrPct = (rangeIsAvailable and not na(confirmedDailyAtr) and confirmedDailyAtr > 0.0)
+     ? (rangeWidth / confirmedDailyAtr) * 100.0
+     : float(na)
 
-// Lower breakout:
-// the previous 5-minute close was inside or at the range and the new close
-// finishes below the lower border.
-bool lowerBreakout = (
-     fiveMinuteSignalsAvailable and
-     newConfirmedFiveMinuteCandle and
-     rangeIsAvailable and
-     closedFiveMinuteClose < rangeLow and
-     precedingFiveMinuteClose >= rangeLow)
+string orbRegimeLabel = not rangeIsAvailable
+     ? "Pending"
+     : (na(relativeOrbRatio)
+          ? "Normal"
+          : (relativeOrbRatio <= compressedThreshold
+               ? "Compressed"
+               : (relativeOrbRatio >= extendedThreshold ? "Extended" : "Normal")))
+
+float orbRegimeCode = not rangeIsAvailable
+     ? float(na)
+     : (orbRegimeLabel == "Extended" ? 1.0 : (orbRegimeLabel == "Compressed" ? -1.0 : 0.0))
+
+int fallbackBarDurationMs = math.max(chartTimeframeSeconds * 1000, 1000)
+int rawBarDurationMs = nz(time_close - time, fallbackBarDurationMs)
+int chartBarDurationMs = rawBarDurationMs > 0 ? rawBarDurationMs : fallbackBarDurationMs
+
+// Developing preview uses host-chart OHLC directly so historical bars never
+// peek ahead at unconfirmed higher-timeframe highs or lows.
+bool inDevelopingWindow = (
+     showDevelopingRange and
+     not rangeIsAvailable and
+     chartMinuteOfDay >= openMinuteOfDay and
+     chartMinuteOfDay < openMinuteOfDay + orbDurationMinutes)
+
+if inDevelopingWindow
+    if na(developingStart)
+        developingStart := time
+        developingHigh := high
+        developingLow := low
+    else
+        developingHigh := math.max(developingHigh, high)
+        developingLow := math.min(developingLow, low)
+
+    int previewRightTime = barstate.islast ? time_close + rightSpaceBars * chartBarDurationMs : time_close
+
+    if na(developingBox)
+        developingBox := box.new(
+             left = developingStart,
+             top = developingHigh,
+             right = previewRightTime,
+             bottom = developingLow,
+             xloc = xloc.bar_time,
+             border_color = borderColor,
+             border_width = borderWidth,
+             border_style = line.style_dashed,
+             bgcolor = fillColor)
+    else
+        box.set_top(developingBox, developingHigh)
+        box.set_bottom(developingBox, developingLow)
+        box.set_right(developingBox, previewRightTime)
+else if not na(developingBox)
+    box.delete(developingBox)
+    developingBox := na
+
+bool newConfirmedRange = rangeIsAvailable and na(currentOrbBox)
+
+if inActiveDisplayWindow and rangeIsAvailable
+    lastActiveCloseTime := math.max(nz(lastActiveCloseTime, time_close), time_close)
+
+if newConfirmedRange
+    int initialBaseClose = not na(lastActiveCloseTime) ? lastActiveCloseTime : math.max(time_close, rangeOpeningTime + orbDurationMs)
+    lastActiveCloseTime := initialBaseClose
+    int initialRightTime = (barstate.islast and inActiveDisplayWindow)
+         ? initialBaseClose + rightSpaceBars * chartBarDurationMs
+         : initialBaseClose
+
+    currentOrbBox := box.new(
+         left = rangeOpeningTime,
+         top = rangeHigh,
+         right = initialRightTime,
+         bottom = rangeLow,
+         xloc = xloc.bar_time,
+         border_color = borderColor,
+         border_width = borderWidth,
+         border_style = line.style_solid,
+         bgcolor = fillColor)
+    array.push(sessionBoxes, currentOrbBox)
+    array.push(sessionBoxDays, chartDayKey)
+
+    if showMidline
+        currentMidline := line.new(
+             x1 = rangeOpeningTime,
+             y1 = rangeMidPrice,
+             x2 = initialRightTime,
+             y2 = rangeMidPrice,
+             xloc = xloc.bar_time,
+             color = midlineColor,
+             style = line.style_dotted,
+             width = 1)
+        array.push(sessionMidlines, currentMidline)
+        array.push(sessionMidlineDays, chartDayKey)
+
+    if showPriceLabels
+        color transparentBg = color.new(borderColor, 100)
+        currentHighLabel := label.new(
+             x = initialRightTime,
+             y = rangeHigh,
+             text = "ORB H " + str.tostring(rangeHigh, format.mintick),
+             xloc = xloc.bar_time,
+             yloc = yloc.price,
+             color = transparentBg,
+             style = label.style_label_left,
+             textcolor = borderColor,
+             size = size.small)
+        array.push(sessionPriceLabels, currentHighLabel)
+        array.push(sessionPriceLabelDays, chartDayKey)
+
+        currentLowLabel := label.new(
+             x = initialRightTime,
+             y = rangeLow,
+             text = "ORB L " + str.tostring(rangeLow, format.mintick),
+             xloc = xloc.bar_time,
+             yloc = yloc.price,
+             color = transparentBg,
+             style = label.style_label_left,
+             textcolor = borderColor,
+             size = size.small)
+        array.push(sessionPriceLabels, currentLowLabel)
+        array.push(sessionPriceLabelDays, chartDayKey)
+
+        if showMidline
+            currentMidLabel := label.new(
+                 x = initialRightTime,
+                 y = rangeMidPrice,
+                 text = "ORB M " + str.tostring(rangeMidPrice, format.mintick),
+                 xloc = xloc.bar_time,
+                 yloc = yloc.price,
+                 color = transparentBg,
+                 style = label.style_label_left,
+                 textcolor = midlineColor,
+                 size = size.small)
+            array.push(sessionPriceLabels, currentMidLabel)
+            array.push(sessionPriceLabelDays, chartDayKey)
 
 //──────────────────────────────────────────────────────────────────────────────
-// Test markers — current day only
+// Breakout, Buffer, RVOL, Break & Retest, and Failed Breakout state engine
+//──────────────────────────────────────────────────────────────────────────────
+
+bool newConfirmedCandle = (
+     not na(closedConfirmTime) and
+     not na(closedConfirmTime[1]) and
+     closedConfirmTime != closedConfirmTime[1])
+
+int closedConfirmDayKey = f_dayKey(closedConfirmTime, effectiveTimezone)
+int closedConfirmMinuteOfDay = f_minuteOfDay(closedConfirmTime, effectiveTimezone)
+
+bool candleAfterOpeningRange = (
+     rangeIsAvailable and
+     closedConfirmDayKey == rangeDayKey and
+     closedConfirmTime >= rangeOpeningTime + orbDurationMs)
+
+bool withinSignalSession = (
+     candleAfterOpeningRange and
+     (not restrictToRth or (closedConfirmMinuteOfDay >= openMinuteOfDay and closedConfirmMinuteOfDay < rthCloseMinuteOfDay)))
+
+float breakoutBuffer = switch bufferMode
+    "Ticks" => bufferTicks * syminfo.mintick
+    "% of ORB width" => rangeIsAvailable ? rangeWidth * (bufferOrbPct * 0.01) : 0.0
+    => 0.0
+
+float upperTriggerLevel = rangeIsAvailable ? (rangeHigh + breakoutBuffer) : float(na)
+float lowerTriggerLevel = rangeIsAvailable ? (rangeLow - breakoutBuffer) : float(na)
+
+bool passesRvolFilter = (
+     not enableRvolFilter or
+     (not na(closedConfirmRvol) and closedConfirmRvol >= minBreakoutRvol))
+
+// Primary upper breakout:
+// preceding confirmation close was at or below upperTriggerLevel and the new
+// confirmed close finishes strictly above upperTriggerLevel.
+bool rawUpperBreakout = (
+     confirmSignalsAvailable and
+     newConfirmedCandle and
+     rangeIsAvailable and
+     withinSignalSession and
+     passesRvolFilter and
+     closedConfirmClose > upperTriggerLevel and
+     precedingConfirmClose <= upperTriggerLevel)
+
+// Primary lower breakout:
+// preceding confirmation close was at or above lowerTriggerLevel and the new
+// confirmed close finishes strictly below lowerTriggerLevel.
+bool rawLowerBreakout = (
+     confirmSignalsAvailable and
+     newConfirmedCandle and
+     rangeIsAvailable and
+     withinSignalSession and
+     passesRvolFilter and
+     closedConfirmClose < lowerTriggerLevel and
+     precedingConfirmClose >= lowerTriggerLevel)
+
+bool allowUpperByMode = (
+     signalFrequencyMode == "Every confirmed crossing" or
+     (signalFrequencyMode == "First breakout per direction" and not upperTriggeredThisSession) or
+     (signalFrequencyMode == "First breakout of session" and not upperTriggeredThisSession and not lowerTriggeredThisSession))
+
+bool allowLowerByMode = (
+     signalFrequencyMode == "Every confirmed crossing" or
+     (signalFrequencyMode == "First breakout per direction" and not lowerTriggeredThisSession) or
+     (signalFrequencyMode == "First breakout of session" and not upperTriggeredThisSession and not lowerTriggeredThisSession))
+
+bool upperBreakout = confirmSignalsAvailable and rawUpperBreakout and allowUpperByMode
+bool lowerBreakout = confirmSignalsAvailable and rawLowerBreakout and allowLowerByMode
+
+// Secondary setups: evaluate active breakout legs strictly on subsequent
+// confirmation bars so retests and traps never co-fire with initial breakouts.
+bool upperRetest = false
+bool lowerRetest = false
+bool failedUpperBreakout = false
+bool failedLowerBreakout = false
+
+if confirmSignalsAvailable and newConfirmedCandle and rangeIsAvailable and withinSignalSession
+    float retestTolerance = math.max(syminfo.mintick * 2.0, rangeWidth * 0.10)
+
+    if upperLegActive and not upperBreakout and not lowerBreakout
+        barsInUpperLeg += 1
+        if rangeWidth > 0.0 and closedConfirmHigh >= rangeHigh + rangeWidth
+            upperLegReachedFull := true
+
+        if closedConfirmClose < rangeHigh
+            if enableFailedBreakoutSignals and not upperLegReachedFull and barsInUpperLeg <= failedBreakoutMaxBars
+                failedUpperBreakout := true
+            upperLegActive := false
+        else if (
+             enableRetestSignals and
+             not upperRetestFiredInLeg and
+             closedConfirmLow <= rangeHigh + retestTolerance and
+             closedConfirmLow >= rangeMidPrice and
+             closedConfirmClose > upperTriggerLevel)
+            upperRetest := true
+            upperRetestFiredInLeg := true
+
+    if lowerLegActive and not lowerBreakout and not upperBreakout
+        barsInLowerLeg += 1
+        if rangeWidth > 0.0 and closedConfirmLow <= rangeLow - rangeWidth
+            lowerLegReachedFull := true
+
+        if closedConfirmClose > rangeLow
+            if enableFailedBreakoutSignals and not lowerLegReachedFull and barsInLowerLeg <= failedBreakoutMaxBars
+                failedLowerBreakout := true
+            lowerLegActive := false
+        else if (
+             enableRetestSignals and
+             not lowerRetestFiredInLeg and
+             closedConfirmHigh >= rangeLow - retestTolerance and
+             closedConfirmHigh <= rangeMidPrice and
+             closedConfirmClose < lowerTriggerLevel)
+            lowerRetest := true
+            lowerRetestFiredInLeg := true
+
+if upperBreakout
+    upperTriggeredThisSession := true
+    upperLegActive := true
+    barsInUpperLeg := 0
+    upperLegReachedFull := rangeWidth > 0.0 and closedConfirmHigh >= rangeHigh + rangeWidth
+    upperRetestFiredInLeg := false
+    lowerLegActive := false
+    sessionStateEvent := "Breakout ↑"
+
+if lowerBreakout
+    lowerTriggeredThisSession := true
+    lowerLegActive := true
+    barsInLowerLeg := 0
+    lowerLegReachedFull := rangeWidth > 0.0 and closedConfirmLow <= rangeLow - rangeWidth
+    lowerRetestFiredInLeg := false
+    upperLegActive := false
+    sessionStateEvent := "Breakout ↓"
+
+if upperRetest
+    sessionStateEvent := "Retest ↑ Held"
+
+if lowerRetest
+    sessionStateEvent := "Retest ↓ Held"
+
+if failedUpperBreakout
+    sessionStateEvent := "Failed ORB ↑"
+
+if failedLowerBreakout
+    sessionStateEvent := "Failed ORB ↓"
+
+//──────────────────────────────────────────────────────────────────────────────
+// 3. Dynamic Measured-Move Extensions (±0.5x, ±1.0x, ±1.5x, ±2.0x)
+//──────────────────────────────────────────────────────────────────────────────
+
+bool revealUpperExtensions = (
+     rangeIsAvailable and
+     not upperExtensionsDrawnToday and
+     rangeWidth > 0.0 and
+     extensionDisplayMode != "Off" and
+     (extensionDisplayMode == "Both sides" or upperBreakout or (not confirmSignalsAvailable and inActiveDisplayWindow and close > rangeHigh)))
+
+bool revealLowerExtensions = (
+     rangeIsAvailable and
+     not lowerExtensionsDrawnToday and
+     rangeWidth > 0.0 and
+     extensionDisplayMode != "Off" and
+     (extensionDisplayMode == "Both sides" or lowerBreakout or (not confirmSignalsAvailable and inActiveDisplayWindow and close < rangeLow)))
+
+int activeTargetRightTime = not na(lastActiveCloseTime)
+     ? ((barstate.islast and inActiveDisplayWindow) ? lastActiveCloseTime + rightSpaceBars * chartBarDurationMs : lastActiveCloseTime)
+     : time_close
+
+if revealUpperExtensions
+    int extStart = extensionDisplayMode == "Both sides" ? rangeOpeningTime : math.max(rangeOpeningTime, nz(closedConfirmTime, time))
+    if showHalfAndFullExtensions
+        f_addExtension(extStart, activeTargetRightTime, rangeHigh + 0.5 * rangeWidth, "+0.5x", upperExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+        f_addExtension(extStart, activeTargetRightTime, rangeHigh + 1.0 * rangeWidth, "+1.0x", upperExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+    if showExtendedTargets
+        f_addExtension(extStart, activeTargetRightTime, rangeHigh + 1.5 * rangeWidth, "+1.5x", upperExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+        f_addExtension(extStart, activeTargetRightTime, rangeHigh + 2.0 * rangeWidth, "+2.0x", upperExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+    upperExtensionsDrawnToday := true
+
+if revealLowerExtensions
+    int extStart = extensionDisplayMode == "Both sides" ? rangeOpeningTime : math.max(rangeOpeningTime, nz(closedConfirmTime, time))
+    if showHalfAndFullExtensions
+        f_addExtension(extStart, activeTargetRightTime, rangeLow - 0.5 * rangeWidth, "-0.5x", lowerExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+        f_addExtension(extStart, activeTargetRightTime, rangeLow - 1.0 * rangeWidth, "-1.0x", lowerExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+    if showExtendedTargets
+        f_addExtension(extStart, activeTargetRightTime, rangeLow - 1.5 * rangeWidth, "-1.5x", lowerExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+        f_addExtension(extStart, activeTargetRightTime, rangeLow - 2.0 * rangeWidth, "-2.0x", lowerExtensionColor, showExtensionLabels, chartDayKey, sessionExtensionLines, sessionExtensionLineDays, currentSessionExtLines, sessionExtensionLabels, sessionExtensionLabelDays, currentSessionExtLabels)
+    lowerExtensionsDrawnToday := true
+
+// Only horizontal right coordinates update as the session progresses;
+// static box/line attributes are initialized once at creation.
+if not na(currentOrbBox) and not na(lastActiveCloseTime)
+    if inActiveDisplayWindow or barstate.islast
+        box.set_right(currentOrbBox, activeTargetRightTime)
+        if not na(currentMidline)
+            line.set_x2(currentMidline, activeTargetRightTime)
+        if not na(currentHighLabel)
+            label.set_x(currentHighLabel, activeTargetRightTime)
+        if not na(currentLowLabel)
+            label.set_x(currentLowLabel, activeTargetRightTime)
+        if not na(currentMidLabel)
+            label.set_x(currentMidLabel, activeTargetRightTime)
+        for extLine in currentSessionExtLines
+            line.set_x2(extLine, activeTargetRightTime)
+        for extLabel in currentSessionExtLabels
+            label.set_x(extLabel, activeTargetRightTime)
+
+//──────────────────────────────────────────────────────────────────────────────
+// 4. Empirical Hit-Rate Tracker & Context Mini-HUD
 //
-// Unlike plot outputs, labels can be deleted when a new chart day begins.
-// Keeping their IDs in signalLabels ensures that prior-day markers disappear
-// during an uninterrupted realtime session as well as after a script reload.
+// Evaluates how often the first confirmed breakout of each loaded session
+// reached +0.5x and +1.0x before touching the opposite ORB border. Ambiguous
+// single-bar whipsaws touching both target and opposite border fail closed.
 //──────────────────────────────────────────────────────────────────────────────
 
-bool showUpperMarker = (
-     showSignalMarkers and
-     upperBreakout)
+if confirmSignalsAvailable and newConfirmedCandle and rangeIsAvailable and rangeWidth > 0.0 and withinSignalSession
+    bool justSetFirstBreakout = false
+    if firstSessionBreakoutDir == 0
+        if upperBreakout
+            firstSessionBreakoutDir := 1
+            statBreakoutSessions += 1
+            justSetFirstBreakout := true
+        else if lowerBreakout
+            firstSessionBreakoutDir := -1
+            statBreakoutSessions += 1
+            justSetFirstBreakout := true
 
-bool showLowerMarker = (
-     showSignalMarkers and
-     lowerBreakout)
+    if firstSessionBreakoutDir == 1 and not sessionStoppedOpposite
+        float halfTarget = rangeHigh + 0.5 * rangeWidth
+        float fullTarget = rangeHigh + 1.0 * rangeWidth
+        if not justSetFirstBreakout and closedConfirmLow <= rangeLow
+            sessionStoppedOpposite := true
+        else if not justSetFirstBreakout or closedConfirmLow > rangeLow
+            if not sessionCountedHalf and closedConfirmHigh >= halfTarget
+                sessionCountedHalf := true
+                statHitHalfSessions += 1
+            if not sessionCountedFull and closedConfirmHigh >= fullTarget
+                sessionCountedFull := true
+                statHitFullSessions += 1
+    else if firstSessionBreakoutDir == -1 and not sessionStoppedOpposite
+        float halfTarget = rangeLow - 0.5 * rangeWidth
+        float fullTarget = rangeLow - 1.0 * rangeWidth
+        if not justSetFirstBreakout and closedConfirmHigh >= rangeHigh
+            sessionStoppedOpposite := true
+        else if not justSetFirstBreakout or closedConfirmHigh < rangeHigh
+            if not sessionCountedHalf and closedConfirmLow <= halfTarget
+                sessionCountedHalf := true
+                statHitHalfSessions += 1
+            if not sessionCountedFull and closedConfirmLow <= fullTarget
+                sessionCountedFull := true
+                statHitFullSessions += 1
+
+var table miniHudTable = table.new(
+     position = f_resolvePosition(miniHudPosition),
+     columns = 2,
+     rows = 4,
+     bgcolor = color.new(color.rgb(18, 22, 33), 8),
+     frame_color = color.new(color.rgb(92, 102, 128), 30),
+     frame_width = 1,
+     border_color = color.new(color.rgb(55, 63, 82), 50),
+     border_width = 1)
+
+if barstate.islast
+    if not showMiniHud
+        table.clear(miniHudTable, 0, 0, 1, 3)
+    else
+        color headerBg = color.new(color.rgb(38, 24, 88), 10)
+        color labelBg = color.new(color.rgb(22, 26, 38), 10)
+        color valueBg = color.new(color.rgb(16, 20, 30), 10)
+        color mutedText = color.rgb(175, 184, 204)
+        color brightText = color.white
+
+        string sessionSummary = f_presetShortLabel(sessionPreset) + " • " + orbTimeframe + "m (" + confirmTimeframe + "m sig)"
+
+        string liveStateText = "Waiting for Open"
+        if inDevelopingWindow
+            liveStateText := "Forming ORB"
+        else if rangeIsAvailable
+            if not confirmSignalsAvailable
+                liveStateText := close > rangeHigh
+                     ? "Above ORB (Visual)"
+                     : (close < rangeLow ? "Below ORB (Visual)" : "Inside ORB (Visual)")
+            else
+                if rangeWidth > 0.0 and close > rangeHigh
+                    liveStateText := sessionStateEvent + " (+" + str.tostring((close - rangeHigh) / rangeWidth, "#.##") + "x)"
+                else if rangeWidth > 0.0 and close < rangeLow
+                    liveStateText := sessionStateEvent + " (-" + str.tostring((rangeLow - close) / rangeWidth, "#.##") + "x)"
+                else
+                    liveStateText := sessionStateEvent
+            if restrictToRth and chartMinuteOfDay >= rthCloseMinuteOfDay
+                liveStateText += " [Closed]"
+
+        string regimeSummary = "Pending"
+        color regimeTextColor = brightText
+        if rangeIsAvailable
+            string widthStr = str.tostring(rangeWidth, format.mintick)
+            string ratioStr = not na(relativeOrbRatio) ? str.tostring(relativeOrbRatio, "#.##") + "x Avg" : "Avg N/A"
+            string atrStr = not na(orbDailyAtrPct) ? str.tostring(orbDailyAtrPct, "#") + "% ATR" : "ATR N/A"
+            regimeSummary := widthStr + " (" + ratioStr + " • " + atrStr + ") • " + orbRegimeLabel
+            regimeTextColor := orbRegimeLabel == "Compressed"
+                 ? color.aqua
+                 : (orbRegimeLabel == "Extended" ? color.orange : brightText)
+
+        string rvolPart = not na(closedConfirmRvol) ? "RVOL " + str.tostring(closedConfirmRvol, "#.##") + "x" : "RVOL N/A"
+        string statsPart = "Hit Rate: Visual-only"
+        if confirmSignalsAvailable
+            if statBreakoutSessions > 0
+                float halfRate = (statHitHalfSessions * 100.0) / statBreakoutSessions
+                float fullRate = (statHitFullSessions * 100.0) / statBreakoutSessions
+                statsPart := "+0.5x: " + str.tostring(halfRate, "#") + "% | +1.0x: " + str.tostring(fullRate, "#") + "% (N=" + str.tostring(statBreakoutSessions) + ")"
+            else
+                statsPart := "No breakouts in sample"
+
+        table.cell(miniHudTable, 0, 0, "ORB Context", text_color = brightText, text_size = size.small, bgcolor = headerBg, text_halign = text.align_left)
+        table.cell(miniHudTable, 1, 0, sessionSummary, text_color = brightText, text_size = size.small, bgcolor = headerBg, text_halign = text.align_right)
+
+        table.cell(miniHudTable, 0, 1, "State", text_color = mutedText, text_size = size.small, bgcolor = labelBg, text_halign = text.align_left)
+        table.cell(miniHudTable, 1, 1, liveStateText, text_color = brightText, text_size = size.small, bgcolor = valueBg, text_halign = text.align_right)
+
+        table.cell(miniHudTable, 0, 2, "Regime", text_color = mutedText, text_size = size.small, bgcolor = labelBg, text_halign = text.align_left)
+        table.cell(miniHudTable, 1, 2, regimeSummary, text_color = regimeTextColor, text_size = size.small, bgcolor = valueBg, text_halign = text.align_right)
+
+        table.cell(miniHudTable, 0, 3, "RVOL / Edge", text_color = mutedText, text_size = size.small, bgcolor = labelBg, text_halign = text.align_left)
+        table.cell(miniHudTable, 1, 3, rvolPart + " • " + statsPart, text_color = brightText, text_size = size.small, bgcolor = valueBg, text_halign = text.align_right)
+
+//──────────────────────────────────────────────────────────────────────────────
+// Test markers — aligned to the closing sub-bar of the confirmation block
+//──────────────────────────────────────────────────────────────────────────────
+
+int markerBarTime = math.max(nz(closedConfirmTime, time), nz(time[1], nz(closedConfirmTime, time)))
+
+bool showUpperMarker = showSignalMarkers and upperBreakout
+bool showLowerMarker = showSignalMarkers and lowerBreakout
+bool showUpperRetestMarker = showSignalMarkers and upperRetest
+bool showLowerRetestMarker = showSignalMarkers and lowerRetest
+bool showFailedUpperMarker = showSignalMarkers and failedUpperBreakout
+bool showFailedLowerMarker = showSignalMarkers and failedLowerBreakout
+
+if showUpperMarker or showLowerMarker or showUpperRetestMarker or showLowerRetestMarker or showFailedUpperMarker or showFailedLowerMarker
+    while array.size(signalLabels) >= 320
+        array.shift(signalLabelDays)
+        label.delete(array.shift(signalLabels))
 
 if showUpperMarker
     label upperMarker = label.new(
-         x = closedFiveMinuteTime,
-         y = closedFiveMinuteClose,
+         x = markerBarTime,
+         y = closedConfirmClose,
          text = "ORB↑",
          xloc = xloc.bar_time,
          yloc = yloc.abovebar,
@@ -279,11 +1302,12 @@ if showUpperMarker
          textcolor = color.lime,
          size = size.small)
     array.push(signalLabels, upperMarker)
+    array.push(signalLabelDays, chartDayKey)
 
 if showLowerMarker
     label lowerMarker = label.new(
-         x = closedFiveMinuteTime,
-         y = closedFiveMinuteClose,
+         x = markerBarTime,
+         y = closedConfirmClose,
          text = "ORB↓",
          xloc = xloc.bar_time,
          yloc = yloc.belowbar,
@@ -292,20 +1316,157 @@ if showLowerMarker
          textcolor = color.red,
          size = size.small)
     array.push(signalLabels, lowerMarker)
+    array.push(signalLabelDays, chartDayKey)
+
+if showUpperRetestMarker
+    label upperRtMarker = label.new(
+         x = markerBarTime,
+         y = closedConfirmLow,
+         text = "ORB↑ RT",
+         xloc = xloc.bar_time,
+         yloc = yloc.belowbar,
+         color = color.aqua,
+         style = label.style_triangleup,
+         textcolor = color.aqua,
+         size = size.tiny)
+    array.push(signalLabels, upperRtMarker)
+    array.push(signalLabelDays, chartDayKey)
+
+if showLowerRetestMarker
+    label lowerRtMarker = label.new(
+         x = markerBarTime,
+         y = closedConfirmHigh,
+         text = "ORB↓ RT",
+         xloc = xloc.bar_time,
+         yloc = yloc.abovebar,
+         color = color.orange,
+         style = label.style_triangledown,
+         textcolor = color.orange,
+         size = size.tiny)
+    array.push(signalLabels, lowerRtMarker)
+    array.push(signalLabelDays, chartDayKey)
+
+if showFailedUpperMarker
+    label failedUpMarker = label.new(
+         x = markerBarTime,
+         y = closedConfirmHigh,
+         text = "ORB↑ FAIL",
+         xloc = xloc.bar_time,
+         yloc = yloc.abovebar,
+         color = color.fuchsia,
+         style = label.style_xcross,
+         textcolor = color.fuchsia,
+         size = size.tiny)
+    array.push(signalLabels, failedUpMarker)
+    array.push(signalLabelDays, chartDayKey)
+
+if showFailedLowerMarker
+    label failedDnMarker = label.new(
+         x = markerBarTime,
+         y = closedConfirmLow,
+         text = "ORB↓ FAIL",
+         xloc = xloc.bar_time,
+         yloc = yloc.belowbar,
+         color = color.yellow,
+         style = label.style_xcross,
+         textcolor = color.yellow,
+         size = size.tiny)
+    array.push(signalLabels, failedDnMarker)
+    array.push(signalLabelDays, chartDayKey)
 
 //──────────────────────────────────────────────────────────────────────────────
-// Alert conditions
+// Data Window outputs (hidden from pane/price scale; available to Data Window,
+// external input.source chaining, and alertcondition plot placeholders)
+//──────────────────────────────────────────────────────────────────────────────
+
+float activeRangeHigh = rangeIsAvailable ? rangeHigh : float(na)
+float activeRangeLow = rangeIsAvailable ? rangeLow : float(na)
+float activeRangeMid = rangeIsAvailable ? rangeMidPrice : float(na)
+float activeConfirmClose = confirmSignalsAvailable ? closedConfirmClose : float(na)
+float activeUpperFullExt = (rangeIsAvailable and rangeWidth > 0.0) ? (rangeHigh + rangeWidth) : float(na)
+float activeLowerFullExt = (rangeIsAvailable and rangeWidth > 0.0) ? (rangeLow - rangeWidth) : float(na)
+float activeRelativeOrbRatio = rangeIsAvailable ? relativeOrbRatio : float(na)
+float activeConfirmRvol = confirmSignalsAvailable ? closedConfirmRvol : float(na)
+
+plot(activeRangeHigh, title = "ORB High", display = display.data_window)
+plot(activeRangeLow, title = "ORB Low", display = display.data_window)
+plot(activeRangeMid, title = "ORB Midline", display = display.data_window)
+plot(activeConfirmClose, title = "Confirmed Signal Close", display = display.data_window)
+plot(activeUpperFullExt, title = "ORB Upper +1.0x", display = display.data_window)
+plot(activeLowerFullExt, title = "ORB Lower -1.0x", display = display.data_window)
+plot(activeRelativeOrbRatio, title = "Relative ORB Ratio", display = display.data_window)
+plot(activeConfirmRvol, title = "Confirmation RVOL", display = display.data_window)
+plot(orbRegimeCode, title = "ORB Regime Code (-1/0/1)", display = display.data_window)
+
+//──────────────────────────────────────────────────────────────────────────────
+// Alert conditions and dynamic alert() calls
 //
-// The current-day filter applies only to visual markers.
-// Alerts remain active for all future sessions.
+// Important: closed-candle values arrive via [1] + lookahead_on at the opening
+// tick of the next bar. When creating an alert from alertcondition(), choose
+// "Once Per Bar" (NOT "Once Per Bar Close") to avoid a one-bar delay, or select
+// "Any alert() function call" which enforces alert.freq_once_per_bar in code.
 //──────────────────────────────────────────────────────────────────────────────
 
 alertcondition(
      condition = enableUpperAlert and upperBreakout,
-     title = "ORB — Upper 5M breakout",
-     message = "{{ticker}}: a confirmed 5-minute candle crossed and closed above the ORB range.")
+     title = "ORB — Upper breakout",
+     message = "{{ticker}}: confirmed candle close ({{plot_3}}) broke above ORB High ({{plot_0}}). +1.0x target: {{plot_4}}.")
 
 alertcondition(
      condition = enableLowerAlert and lowerBreakout,
-     title = "ORB — Lower 5M breakout",
-     message = "{{ticker}}: a confirmed 5-minute candle crossed and closed below the ORB range.")
+     title = "ORB — Lower breakout",
+     message = "{{ticker}}: confirmed candle close ({{plot_3}}) broke below ORB Low ({{plot_1}}). -1.0x target: {{plot_5}}.")
+
+alertcondition(
+     condition = enableRetestSignals and upperRetest,
+     title = "ORB — Upper Break & Retest",
+     message = "{{ticker}}: confirmed Break & Retest held above ORB High ({{plot_0}}) at {{plot_3}}.")
+
+alertcondition(
+     condition = enableRetestSignals and lowerRetest,
+     title = "ORB — Lower Break & Retest",
+     message = "{{ticker}}: confirmed Break & Retest held below ORB Low ({{plot_1}}) at {{plot_3}}.")
+
+alertcondition(
+     condition = enableFailedBreakoutSignals and failedUpperBreakout,
+     title = "ORB — Failed Upper Breakout (Trap)",
+     message = "{{ticker}}: failed upper ORB breakout closed back inside range ({{plot_3}} < {{plot_0}}).")
+
+alertcondition(
+     condition = enableFailedBreakoutSignals and failedLowerBreakout,
+     title = "ORB — Failed Lower Breakout (Trap)",
+     message = "{{ticker}}: failed lower ORB breakout closed back inside range ({{plot_3}} > {{plot_1}}).")
+
+string rvolAlertSuffix = not na(closedConfirmRvol) ? " | RVOL " + str.tostring(closedConfirmRvol, "#.##") + "x" : ""
+string regimeAlertSuffix = " | Regime: " + orbRegimeLabel + (not na(relativeOrbRatio) ? " (" + str.tostring(relativeOrbRatio, "#.##") + "x Avg)" : "")
+
+if enableDynamicAlerts
+    if enableUpperAlert and upperBreakout
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): UPPER BREAKOUT close " + str.tostring(closedConfirmClose, format.mintick) + " > ORB High " + str.tostring(rangeHigh, format.mintick) + " | +0.5x " + str.tostring(rangeHigh + 0.5 * rangeWidth, format.mintick) + " | +1.0x " + str.tostring(rangeHigh + rangeWidth, format.mintick) + rvolAlertSuffix + regimeAlertSuffix,
+             freq = alert.freq_once_per_bar)
+
+    if enableLowerAlert and lowerBreakout
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): LOWER BREAKOUT close " + str.tostring(closedConfirmClose, format.mintick) + " < ORB Low " + str.tostring(rangeLow, format.mintick) + " | -0.5x " + str.tostring(rangeLow - 0.5 * rangeWidth, format.mintick) + " | -1.0x " + str.tostring(rangeLow - rangeWidth, format.mintick) + rvolAlertSuffix + regimeAlertSuffix,
+             freq = alert.freq_once_per_bar)
+
+    if enableRetestSignals and upperRetest
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): UPPER BREAK & RETEST held ORB High " + str.tostring(rangeHigh, format.mintick) + ", close " + str.tostring(closedConfirmClose, format.mintick) + rvolAlertSuffix + regimeAlertSuffix,
+             freq = alert.freq_once_per_bar)
+
+    if enableRetestSignals and lowerRetest
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): LOWER BREAK & RETEST held ORB Low " + str.tostring(rangeLow, format.mintick) + ", close " + str.tostring(closedConfirmClose, format.mintick) + rvolAlertSuffix + regimeAlertSuffix,
+             freq = alert.freq_once_per_bar)
+
+    if enableFailedBreakoutSignals and failedUpperBreakout
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): FAILED UPPER BREAKOUT (Bull Trap) re-entered ORB at " + str.tostring(closedConfirmClose, format.mintick) + " < ORB High " + str.tostring(rangeHigh, format.mintick) + " | Midline " + str.tostring(rangeMidPrice, format.mintick),
+             freq = alert.freq_once_per_bar)
+
+    if enableFailedBreakoutSignals and failedLowerBreakout
+        alert(
+             message = syminfo.ticker + " (" + orbTimeframe + "m ORB / " + confirmTimeframe + "m sig): FAILED LOWER BREAKOUT (Bear Trap) re-entered ORB at " + str.tostring(closedConfirmClose, format.mintick) + " > ORB Low " + str.tostring(rangeLow, format.mintick) + " | Midline " + str.tostring(rangeMidPrice, format.mintick),
+             freq = alert.freq_once_per_bar)
