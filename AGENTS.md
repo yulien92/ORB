@@ -6,7 +6,8 @@ Operating manual for AI coding agents working on **ORB Opening Range Box** (`ORB
 
 - `ORB_Opening_Range_Box.pine` — canonical indicator source (Pine v6, UTF-8 without BOM, `LF`).
 - `tests/Invoke-StaticContracts.ps1` — dependency-free static, AST-operator, mutation, and state-machine test runner (pure 7-bit ASCII, `CRLF`).
-- `.github/workflows/ci.yml` — CI running `Invoke-StaticContracts.ps1` on Windows PowerShell 5.1 and PowerShell 7+.
+- `tests/Invoke-TemporalContracts.ps1` — source-predicate mutation, LTF snapshot mapping, opening-bar, and calendar/DST contract runner (pure 7-bit ASCII, `CRLF`).
+- `.github/workflows/ci.yml` — CI running both test runners on Windows PowerShell 5.1 and PowerShell 7+.
 
 ## Context Pointers
 
@@ -15,7 +16,7 @@ Load only the document matching the current branch of work:
 - **Contract**: read [SPECS.md](SPECS.md) when modifying sessions, timezones, `request.security()`, breakout/retest/trap rules, RVOL, extensions, Mini-HUD, Data Window plots, or alert signatures.
 - **History**: read [MEMORY.md](MEMORY.md) before altering architecture, changing PowerShell test helpers, investigating past regressions, or updating evidence gates.
 - **User-facing**: read [README.md](README.md) when updating installation, alert setup instructions, supported chart matrix, or published revision hashes.
-- **Runtime evidence**: read [validation/](validation/) when claiming TradingView compile/runtime/replay/alert status.
+- **Runtime evidence**: read [validation/](validation/) and [AUDIT.md](AUDIT.md) when claiming TradingView compile/runtime/replay/alert status.
 
 ## Validation Command
 
@@ -23,9 +24,10 @@ Run after every edit to `.pine`, `.ps1`, `.md`, or CI files:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-StaticContracts.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-TemporalContracts.ps1
 ```
 
-Expect `Static contracts: 90 passed, 0 failed` and exit code `0`.
+Expect `Static contracts: 93 passed, 0 failed`, `Temporal contracts: 61 passed, 0 failed`, and exit code `0`.
 
 ## Hard Invariants
 

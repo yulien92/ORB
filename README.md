@@ -144,14 +144,15 @@ simulation contracts from Windows PowerShell 5.1 or PowerShell 7+:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-StaticContracts.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-TemporalContracts.ps1
 ```
 
 ### Current revision hashes (`v1.2.0`)
 
 - Canonical LF SHA-256:
-  `E4F63E107F327C4D1653C61F34DC2BA3C0418F88C7D8E65D5B80CDA8CCC3E1AC`
-- Executable-normalized SHA-256 (`43354` chars):
-  `7833DB6FCAC984752F96DAA4A9F20F8B949C99B111DC1D8E4423F683DA826D55`
+  `F9C2F9BE3C3A38178D4EEED632951F32856E1A53C0C65231B50DA87075BDE758`
+- Executable-normalized SHA-256 (`44341` chars):
+  `1F285E7ED93A017EBC29EC20BB06FD77EB97F58FC7D5FF027A4EDC2920370E40`
 
 ## Evidence gates
 
@@ -159,7 +160,7 @@ These gates are independent and must be reported separately:
 
 | Gate | Current status |
 | --- | --- |
-| Local static, AST-operator, mutation, and simulation contracts | Passed (`v1.2.0`): 90 tests |
+| Local static, temporal, AST-operator, mutation, and simulation contracts | Passed (`v1.2.0`): 93 static + 61 temporal tests |
 | Pine v6 compilation in TradingView | Passed for prior `v1.0.0` revision (`validation/2026-09-04-tradingview-visual-only.md`); pending re-run for `v1.2.0` |
 | Supported full-mode & visual-only runtime activation | Passed for prior revision; pending isolated re-run for `v1.2.0` |
 | Global session presets (`NY` / `London` / `Tokyo` / CME futures) | Covered by local contracts; pending TradingView chart verification for `v1.2.0` |
@@ -181,4 +182,5 @@ TradingView runtime records and their documented limitations.
 - [`SPECS.md`](SPECS.md) — Formal technical specification of modes, sessions, `request.security()`, state machines, outputs, and alerts.
 - [`MEMORY.md`](MEMORY.md) — Architectural decisions, resolved gotchas, revision hash ledger, and open TradingView runtime gates.
 - [`CHANGELOG.md`](CHANGELOG.md) — Version history and notable user-visible changes.
+- [`AUDIT.md`](AUDIT.md) — Production audit matrix and gate definitions.
 - [`validation/`](validation/) — Revision-specific TradingView runtime evidence logs.

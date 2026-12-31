@@ -680,10 +680,13 @@ Test-Regex -Name 'Opening range guards against prior-day open bar carryover' -Te
 $requestSecurityCount = [regex]::Matches($codeOnly, 'request\.security\s*\(').Count
 Test-Contract -Name 'Exactly three request.security calls exist (ORB, Daily ATR[1], Confirmation+RVOL)' -Condition ($requestSecurityCount -eq 3) -Detail "Found $requestSecurityCount"
 Test-NoRegex -Name 'No lower-timeframe array request is introduced' -Text $codeOnly -Pattern 'request\.security_lower_tf\s*\('
+Test-Regex -Name 'Opening range validates complete bar duration and non-inverted OHLC' -Text $codeOnly -Pattern 'time_close\[1\]\s*-\s*time\[1\]\s*==\s*expectedBarMs[\s\S]*?high\[1\]\s*>=\s*low\[1\]'
+Test-Regex -Name 'Opening range uses contextual lookahead for charts above ORB timeframe' -Text $codeOnly -Pattern 'lookahead\s*=\s*chartAboveOpeningRange\s*\?\s*barmerge\.lookahead_off\s*:\s*barmerge\.lookahead_on'
 Test-Regex -Name 'Opening range publishes strictly confirmed [1] values and out-of-sample width ratio' -Text $codeOnly -Pattern 'accumHigh\s*:=\s*high\[1\][\s\S]*?\[time\[1\],\s*confirmedHigh,\s*confirmedLow,\s*openingTime,\s*publishedAvgWidth,\s*publishedWidthRatio\]'
 Test-Regex -Name 'Daily ATR request uses prior closed daily bar [1] with explicit lookahead_on' -Text $codeOnly -Pattern 'timeframe\s*=\s*"D"[\s\S]*?expression\s*=\s*ta\.atr\(atrLength\)\[1\][\s\S]*?lookahead\s*=\s*barmerge\.lookahead_on'
 Test-Regex -Name 'Visual-only mode skips unnecessary lower-timeframe confirmation requests' -Text $codeOnly -Pattern 'string\s+signalRequestTimeframe\s*=\s*confirmSignalsAvailable\s*\?\s*confirmTimeframe\s*:\s*timeframe\.period'
-Test-Regex -Name 'Confirmation context publishes strictly confirmed [1] and [2] OHLC and RVOL' -Text $codeOnly -Pattern '\[time\[1\],\s*open\[1\],\s*high\[1\],\s*low\[1\],\s*close\[1\],\s*close\[2\],\s*publishedRvol\]'
+Test-Regex -Name 'Confirmation context publishes strictly confirmed [1] and [2] timestamps, OHLC, and RVOL' -Text $codeOnly -Pattern '\[time\[1\],\s*time_close\[1\],\s*time_close\[2\],\s*open\[1\],\s*high\[1\],\s*low\[1\],\s*close\[1\],\s*close\[2\],\s*publishedRvol\]'
+Test-Regex -Name 'Confirmation breakouts enforce signalTimesAreValid contiguity and completeness guard' -Text $codeOnly -Pattern 'bool\s+signalTimesAreValid\s*=\s*\([\s\S]*?precedingConfirmCloseTime\s*==\s*closedConfirmTime[\s\S]*?time\s*-\s*closedConfirmCloseTime\s*<\s*confirmDurationMs\)'
 Test-Regex -Name 'Developing range preview uses host-chart prices with dashed border' -Text $codeOnly -Pattern 'developingHigh\s*:=\s*high[\s\S]*?border_style\s*=\s*line\.style_dashed'
 
 # 4. Chart context, confirmation divisor alignment, and bar-zero guard
@@ -918,8 +921,9 @@ if (-not $SkipRepositoryChecks) {
     Test-Contract -Name 'Repository includes a LICENSE file' -Condition (
         Test-Path -LiteralPath $licensePath -PathType Leaf
     )
-    Test-Contract -Name 'Repository includes a CI workflow running static contracts' -Condition (
-        $ciWorkflowText.Contains('Invoke-StaticContracts.ps1')
+    Test-Contract -Name 'Repository includes a CI workflow running static and temporal contracts' -Condition (
+        $ciWorkflowText.Contains('Invoke-StaticContracts.ps1') -and
+        $ciWorkflowText.Contains('Invoke-TemporalContracts.ps1')
     )
     Test-Contract -Name 'README documents v1.2.0 presets, regime, RVOL/retest/failed ORB, extensions, and Mini-HUD' -Condition (
         $readmeText.Contains('Relative ORB Width') -and

@@ -400,6 +400,11 @@ string orbRequestTimeframe = (openMinuteOfDay % 30 == 0)
      ? (orbTimeframe == "60" ? "30" : orbTimeframe)
      : ((openMinuteOfDay % 15 == 0 and orbTimeframe != "5") ? "15" : "5")
 
+int orbRequestSeconds = timeframe.in_seconds(orbRequestTimeframe)
+int orbRequestDurationMs = orbRequestSeconds * 1000
+int confirmDurationMs = confirmSeconds * 1000
+bool chartAboveOpeningRange = chartTimeframeSeconds > orbRequestSeconds
+
 // Skip lower-timeframe confirmation series when running in visual-only mode.
 string signalRequestTimeframe = confirmSignalsAvailable ? confirmTimeframe : timeframe.period
 
@@ -516,7 +521,7 @@ if barstate.islast
 // short-history sub-minute charts receive a full N-session baseline.
 //──────────────────────────────────────────────────────────────────────────────
 
-f_openingRange(int durationMinutes, int openStartMin, int lookbackSessions, string tz) =>
+f_openingRange(int durationMinutes, int openStartMin, int expectedBarMs, int lookbackSessions, string tz) =>
     var float accumHigh = na
     var float accumLow = na
     var int accumStart = na
@@ -543,8 +548,12 @@ f_openingRange(int durationMinutes, int openStartMin, int lookbackSessions, stri
 
     bool requestedBarAdvanced = not na(time[1]) and time != time[1]
     bool previousBarSameDay = not requestedNewDay and not na(previousDayKey) and currentDayKey == previousDayKey
+    bool previousBarComplete = (
+         not na(time_close[1]) and
+         time_close[1] - time[1] == expectedBarMs and
+         not na(high[1]) and not na(low[1]) and high[1] >= low[1])
 
-    if requestedBarAdvanced and previousBarSameDay and na(confirmedHigh)
+    if requestedBarAdvanced and previousBarSameDay and previousBarComplete and na(confirmedHigh)
         int prevMinuteOfDay = f_minuteOfDay(time[1], tz)
         int durationWindowMs = durationMinutes * 60000
 
@@ -578,12 +587,15 @@ f_openingRange(int durationMinutes, int openStartMin, int lookbackSessions, stri
 
     [time[1], confirmedHigh, confirmedLow, openingTime, publishedAvgWidth, publishedWidthRatio]
 
+// HTF/same-TF: confirmed [1] prices with lookahead_on. LTF (chart > ORB TF):
+// lookahead_off selects the LAST intrabar snapshot so 60m/240m/720m charts
+// preserve the confirmed opening range instead of only the day-reset snapshot.
 [closedOrbBarTime, rangeHigh, rangeLow, rangeOpeningTime, avgPriorOrbWidth, relativeOrbRatio] = request.security(
      symbol = syminfo.tickerid,
      timeframe = orbRequestTimeframe,
-     expression = f_openingRange(orbDurationMinutes, openMinuteOfDay, regimeLookback, effectiveTimezone),
+     expression = f_openingRange(orbDurationMinutes, openMinuteOfDay, orbRequestDurationMs, regimeLookback, effectiveTimezone),
      gaps = barmerge.gaps_off,
-     lookahead = barmerge.lookahead_on)
+     lookahead = chartAboveOpeningRange ? barmerge.lookahead_off : barmerge.lookahead_on)
 
 // Prior closed Daily ATR(N) — strictly [1] offset so zero intrabar repainting
 // or lookahead bias occurs during the active session.
@@ -633,9 +645,9 @@ f_confirmationContext(string tz, int lookback) =>
         else
             publishedRvol := float(na)
 
-    [time[1], open[1], high[1], low[1], close[1], close[2], publishedRvol]
+    [time[1], time_close[1], time_close[2], open[1], high[1], low[1], close[1], close[2], publishedRvol]
 
-[closedConfirmTime, closedConfirmOpen, closedConfirmHigh, closedConfirmLow, closedConfirmClose, precedingConfirmClose, closedConfirmRvol] = request.security(
+[closedConfirmTime, closedConfirmCloseTime, precedingConfirmCloseTime, closedConfirmOpen, closedConfirmHigh, closedConfirmLow, closedConfirmClose, precedingConfirmClose, closedConfirmRvol] = request.security(
      symbol = syminfo.tickerid,
      timeframe = signalRequestTimeframe,
      expression = f_confirmationContext(effectiveTimezone, rvolLookback),
@@ -805,8 +817,10 @@ if chartNewDay
 bool rangeIsAvailable = (
      not na(rangeHigh) and
      not na(rangeLow) and
+     rangeHigh >= rangeLow and
      not na(rangeOpeningTime) and
-     rangeDayKey == chartDayKey)
+     rangeDayKey == chartDayKey and
+     rangeOpeningTime + orbDurationMs <= time_close)
 
 float rangeWidth = rangeIsAvailable ? (rangeHigh - rangeLow) : float(na)
 float rangeMidPrice = rangeIsAvailable ? (rangeHigh + rangeLow) * 0.5 : float(na)
@@ -981,6 +995,16 @@ bool passesRvolFilter = (
      not enableRvolFilter or
      (not na(closedConfirmRvol) and closedConfirmRvol >= minBreakoutRvol))
 
+// Reject incomplete confirmation candles, non-contiguous bars across halts or
+// gaps, and stale pre-gap confirmation snapshots.
+bool signalTimesAreValid = (
+     not na(closedConfirmClose) and not na(precedingConfirmClose) and
+     not na(closedConfirmCloseTime) and not na(precedingConfirmCloseTime) and
+     closedConfirmCloseTime - closedConfirmTime == confirmDurationMs and
+     precedingConfirmCloseTime == closedConfirmTime and
+     closedConfirmCloseTime <= time_close and
+     time - closedConfirmCloseTime < confirmDurationMs)
+
 // Primary upper breakout:
 // preceding confirmation close was at or below upperTriggerLevel and the new
 // confirmed close finishes strictly above upperTriggerLevel.
@@ -989,6 +1013,7 @@ bool rawUpperBreakout = (
      newConfirmedCandle and
      rangeIsAvailable and
      withinSignalSession and
+     signalTimesAreValid and
      passesRvolFilter and
      closedConfirmClose > upperTriggerLevel and
      precedingConfirmClose <= upperTriggerLevel)
@@ -1001,6 +1026,7 @@ bool rawLowerBreakout = (
      newConfirmedCandle and
      rangeIsAvailable and
      withinSignalSession and
+     signalTimesAreValid and
      passesRvolFilter and
      closedConfirmClose < lowerTriggerLevel and
      precedingConfirmClose >= lowerTriggerLevel)

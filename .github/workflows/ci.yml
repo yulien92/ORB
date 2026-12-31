@@ -1,4 +1,4 @@
-name: Static Contracts
+name: Static & Temporal Contracts
 
 on:
   push:
@@ -10,16 +10,24 @@ permissions:
 
 jobs:
   contracts:
-    name: Pine v6 Static & Deterministic Contracts
+    name: Pine v6 Static & Temporal Contracts
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Run contracts in Windows PowerShell 5.1 (-File)
+      - name: Run static contracts in Windows PowerShell 5.1 (-File)
         shell: powershell
         run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-StaticContracts.ps1
 
-      - name: Run contracts in PowerShell 7+ (-File)
+      - name: Run temporal contracts in Windows PowerShell 5.1 (-File)
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-TemporalContracts.ps1
+
+      - name: Run static contracts in PowerShell 7+ (-File)
         shell: pwsh
         run: pwsh -NoProfile -File ./tests/Invoke-StaticContracts.ps1
+
+      - name: Run temporal contracts in PowerShell 7+ (-File)
+        shell: pwsh
+        run: pwsh -NoProfile -File ./tests/Invoke-TemporalContracts.ps1

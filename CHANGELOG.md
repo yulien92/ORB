@@ -34,6 +34,10 @@ this file.
   `x ORB` excursion), regime diagnostics, `Time-of-Day RVOL`, and
   timeframe-invariant empirical `+0.5x` and `+1.0x` first-breakout hit rates
   across loaded sessions.
+- **Production-audit hardening merged from `codex/production-audit-2026-09-06`:**
+  - Contextual `lookahead` (`chartAboveOpeningRange ? barmerge.lookahead_off : barmerge.lookahead_on`) so higher-timeframe charts (`60m`/`240m`/`720m`) preserve the confirmed lower-timeframe ORB snapshot without waiting for chart close or losing the range to the day-reset bar.
+  - Strict bar completeness (`previousBarComplete`) and confirmation contiguity/freshness (`signalTimesAreValid`) guards rejecting partial bars, inverted OHLC, and stale cross-gap comparisons.
+  - Integrated `tests/Invoke-TemporalContracts.ps1` into CI alongside `tests/Invoke-StaticContracts.ps1`, plus `AUDIT.md` and `validation/2026-09-06-*.md`.
 - Expanded Data Window outputs to nine hidden plots (`ORB High`, `ORB Low`,
   `ORB Midline`, `Confirmed Signal Close`, `ORB Upper +1.0x`,
   `ORB Lower -1.0x`, `Relative ORB Ratio`, `Confirmation RVOL`, and

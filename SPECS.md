@@ -34,26 +34,28 @@ Default `confirmTimeframe` is `"5"` (options: `"1"`, `"3"`, `"5"`, `"15"`). Unde
 
 ## 3. `request.security()` Topology (Exactly 3 Calls)
 
-All three calls use `gaps = barmerge.gaps_off` and `lookahead = barmerge.lookahead_on` with strictly closed `[1]`/`[2]` expressions (zero future leakage):
+All three calls use `gaps = barmerge.gaps_off` with strictly closed `[1]`/`[2]` expressions (zero future leakage):
 
-1. **Opening range + out-of-sample width ratio** (`timeframe = orbRequestTimeframe`):
+1. **Opening range + out-of-sample width ratio** (`timeframe = orbRequestTimeframe`, `lookahead = chartAboveOpeningRange ? barmerge.lookahead_off : barmerge.lookahead_on`):
    `f_openingRange()` returns `[time[1], confirmedHigh, confirmedLow, openingTime, publishedAvgWidth, publishedWidthRatio]`.
-   - `previousBarSameDay` prevents a halted/illiquid prior session ending on the open bar from carrying over into the new day.
+   - Contextual lookahead: `lookahead_off` when `chartTimeframeSeconds > orbRequestSeconds` selects the last intrabar snapshot on `60m`/`240m`/`720m` charts instead of only the day-reset snapshot; `lookahead_on` applies on chart timeframes `<= orbRequestTimeframe`.
+   - `previousBarSameDay` and `previousBarComplete` (`time_close[1] - time[1] == expectedBarMs` and `high[1] >= low[1]`) prevent partial/inverted bars and prior-day open carryover.
    - `baselineAvg = array.avg(priorWidths)` is computed *before* pushing `todayWidth` (strictly out-of-sample, max `regimeLookback` entries, default `20`).
-2. **Prior Daily ATR** (`timeframe = "D"`):
+2. **Prior Daily ATR** (`timeframe = "D"`, `lookahead = barmerge.lookahead_on`):
    `ta.atr(atrLength)[1]` (default `atrLength = 14`).
-3. **Confirmation candles + O(1) Time-of-Day RVOL** (`timeframe = signalRequestTimeframe`):
+3. **Confirmation candles + O(1) Time-of-Day RVOL** (`timeframe = signalRequestTimeframe`, `lookahead = barmerge.lookahead_on`):
    `signalRequestTimeframe` is `confirmTimeframe` in Full mode, `timeframe.period` in Visual-only mode (avoids loading an unused lower-TF series).
-   `f_confirmationContext()` returns `[time[1], open[1], high[1], low[1], close[1], close[2], publishedRvol]`.
+   `f_confirmationContext()` returns `[time[1], time_close[1], time_close[2], open[1], high[1], low[1], close[1], close[2], publishedRvol]`.
    - Ring buffer: `matrix<float>(1440, rvolLookback, 0.0)` indexed by minute-of-day slot (default `rvolLookback = 15`). `publishedRvol` divides `volume[1]` by the prior mean of the same slot before updating the buffer.
 
 ## 4. Signal & State-Machine Contracts
 
 - **New confirmed candle guard**: `not na(closedConfirmTime) and not na(closedConfirmTime[1]) and closedConfirmTime != closedConfirmTime[1]` (avoids Pine v6 `na != 0` evaluating `true` on `bar_index == 0`).
+- **Temporal completeness & contiguity guard (`signalTimesAreValid`)**: requires non-`na` closes/timestamps, complete confirmation bar duration (`closedConfirmCloseTime - closedConfirmTime == confirmDurationMs`), contiguous prior candle (`precedingConfirmCloseTime == closedConfirmTime`), and fresh observation (`closedConfirmCloseTime <= time_close` and `time - closedConfirmCloseTime < confirmDurationMs`).
 - **Displacement buffer** (`breakoutBuffer`): `"None"` (`0.0`), `"Ticks"` (`bufferTicks * syminfo.mintick`), `"% of ORB width"` (`rangeWidth * bufferOrbPct * 0.01`).
   - `upperTriggerLevel = rangeHigh + breakoutBuffer`
   - `lowerTriggerLevel = rangeLow - breakoutBuffer`
-- **Primary breakouts** (all require `confirmSignalsAvailable`, `newConfirmedCandle`, `rangeIsAvailable`, `withinSignalSession`, `passesRvolFilter`):
+- **Primary breakouts** (all require `confirmSignalsAvailable`, `newConfirmedCandle`, `rangeIsAvailable`, `withinSignalSession`, `signalTimesAreValid`, `passesRvolFilter`):
   - Upper: `closedConfirmClose > upperTriggerLevel and precedingConfirmClose <= upperTriggerLevel` (strict `>` / `<=`).
   - Lower: `closedConfirmClose < lowerTriggerLevel and precedingConfirmClose >= lowerTriggerLevel` (strict `<` / `>=`).
 - **Frequency filter** (`signalFrequencyMode`): `"Every confirmed crossing"` (default), `"First breakout per direction"`, `"First breakout of session"`.
